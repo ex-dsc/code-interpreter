@@ -6,7 +6,9 @@ Deploy the horizontally-scalable Code Interpreter API stack to Kubernetes.
 
 - Docker Desktop with Kubernetes enabled, OR
 - Minikube installed (`brew install minikube` / `choco install minikube`)
-- Helm 3.x (`brew install helm` / `choco install kubernetes-helm`)
+- Helm >= 3.8 (`brew install helm` / `choco install kubernetes-helm`) — the
+  redis and minio subcharts are pulled from an OCI registry, which older Helm
+  releases only support behind an experimental flag
 - kubectl (`brew install kubectl` / `choco install kubernetes-cli`)
 
 ## Execution manifest signing keys (required)
@@ -47,11 +49,96 @@ use it outside local development.
 
 ## Production deployment notes
 
+**Runner shutdown.** Set `workerSandbox.sandboxRunner.gracefulDrain.enabled=true`
+to stop accepting executions before termination. Readiness fails during drain;
+liveness keeps the existing workspace, file-descriptor, and guest-clock checks.
+The preStop hook and SIGTERM share one drain deadline. Defaults are a 5-second
+minimum wait, a 45-second execution deadline, and a 60-second pod grace period.
+Use the `gracefulDrain` settings rather than environment overrides; the chart
+requires the grace period to exceed the drain deadline by more than 5 seconds.
+The worker retries only a `503` with `error: runner_draining`, at most twice;
+network failures and ambiguous execution results are not retried.
+The advertised retry delay covers the propagation floor; both settings must
+fit the worker's 5-second maximum delay. With defaults, `Retry-After` is 5.
+The preStop exec hook signs a request with a per-pod Ed25519 private key on the
+host. Only its public verifier enters the guest. Remote requests without that
+signature, including signatures from another pod, cannot activate drain.
+
+Validate first in a development cluster: start an execution with a known result,
+terminate its runner while it is active, and confirm the result arrives once,
+readiness fails, new work reaches a ready runner, and the old pod exits within
+its grace period. Repeat with an execution exceeding the drain deadline to
+verify bounded shutdown. Promote to staging, repeat these checks, then promote
+to production. A successful health check alone does not validate active drain.
+
 This chart deploys the full service stack on a single cluster and is the
 supported path for self-hosting. A few things are intentionally left to your
 platform rather than templated here: external ingress/service mesh, KEDA-style
 queue-depth autoscaling, and cloud-IAM secret delivery (the env hooks below
 cover all of them).
+
+**Prometheus scraping.** With `metrics.enabled=true` and
+`workerSandbox.enabled=true`, separate PodMonitors scrape the service-worker's `health` port and the sandbox-runner's
+`sandbox` port at `/metrics`. Only the latter exports
+`codeapi_sandbox_post_cleanup_*` metrics. Both inherit `metrics.interval` and
+`metrics.scrapeTimeout`. Install the Prometheus Operator PodMonitor CRD and
+configure Prometheus to discover this release's PodMonitors and namespace.
+
+The default NetworkPolicy allows runner ingress only from service-worker pods.
+To permit scraping with `networkPolicy.enabled=true`, explicitly match your
+trusted Prometheus namespace **and** pod labels in one peer, for example:
+
+```yaml
+metrics:
+  enabled: true
+  sandboxRunner:
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: observability
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: prometheus
+```
+
+Replace the example labels with those of your scraper. The default empty list
+adds no access, even when metrics are enabled. This rule is rendered only while
+metrics and the worker/sandbox tier are enabled. It uses the configured runner
+port and does not change sandbox egress. Any policies on the Prometheus side
+must also allow the scrape connection. When chart network policies are disabled,
+allow scraping through your platform's policies instead.
+
+NetworkPolicy cannot restrict access to an HTTP path. These peers can reach the
+runner's execution endpoint as well, so do not use unrestricted peers such as
+`{}` or disable execution-manifest verification to enable scraping. No extra
+Service or externally exposed port is created. Chart upgrades do not modify
+runner images or require changes to stored session state for this scrape wiring.
+
+**Pairing-fence rollbacks.** Do not use a direct `helm rollback` from a chart
+revision containing the bridge pairing fence to an older revision. Helm runs
+rollback hooks from the target revision, so a pre-fence target cannot stop its
+own old and new API replicas from overlapping. Use the chart's fail-closed
+helper instead:
+
+```bash
+helm/codeapi/scripts/safe-pairing-rollback.sh RELEASE REVISION NAMESPACE
+```
+
+The helper records an out-of-band rollback epoch, deletes the API HPA, scales
+the live fenced API deployment to zero, verifies that the Deployment and every
+matching pod have converged to zero, and only then invokes `helm rollback`.
+When a fenced revision is deployed again, the epoch forces one fresh cleanup of
+legacy pairing codes even if the original migration window has expired. This
+causes an API outage by design. If rollback fails, the helper repeats the drain
+after re-discovering every API Deployment and explicitly deletes any remaining
+API pods, so a partially applied rollback cannot leave a mixed-version API
+running. The operator running it needs permission to read/scale Deployments,
+delete HPAs and pods, and create or update the rollback ConfigMap.
+Pass the intended cluster context to both `kubectl` and `helm` before invoking
+the helper; it rejects forwarded kubeconfig, context, identity, API-server, and
+namespace flags and Helm-specific target environment overrides so the drain and
+rollback cannot target different clusters. Termination signals during Helm
+also trigger a final recovery drain before the helper exits.
 
 **Execution profile.** By default this chart leaves
 `CODEAPI_EXECUTION_PROFILE` unset. Its bundled HTTP/stateless configuration is
@@ -89,6 +176,15 @@ The worker also needs the remaining Lambda networking, checkpoint-store, and
 hardening variables documented in `docs/lambda-microvm/README.md`. This chart
 still renders its bundled sandbox-runner, though a Lambda worker does not call
 it; a platform-specific stateful deployment may omit that component.
+
+Resident hosted apps are an opt-in capability of that stateful deployment.
+Configure `CODEAPI_HOSTED_APPS_ENABLED`, the preview origin, and both hosted-app
+keys through `api.extraEnv`; configure only the feature flag and credential key
+on `workerSandbox.extraEnv`, along with the dedicated app image settings.
+Wildcard DNS and TLS for the preview origin must route to the API service
+separately from the normal CodeAPI host. See “Hosted-app control plane and preview gateway” in
+`docs/lambda-microvm/README.md`; do not serve previews beneath the privileged
+LibreChat/CodeAPI origin.
 
 For an existing affinity/strict deployment from before execution profiles,
 first roll the new binary to API and worker pods with
