@@ -1,17 +1,27 @@
 import type { Queue } from 'bullmq';
 import type { Express } from 'express';
-import { pyQueue, otherQueue, pyQueueEvents, otherQueueEvents, connection } from './queue';
-import { validateStartupAuthConfig } from './auth/startup';
-import { env } from './config';
 import {
+  pyQueue,
+  otherQueue,
+  connection,
+  closeQueueConnections,
+} from './queue';
+import { validateStartupAuthConfig } from './auth/startup';
+import { env, hostedAppOperationTimeoutMs } from './config';
+import {
+  validateApiBridgePolicy,
   validateApiHardenedConfig,
+  validateApiSandboxBackendPolicy,
   validateExecutionProfilePolicy,
+  validateHostedAppsApiConfig,
   validateSandboxBackendPolicy,
   validateWorkerHardenedConfig,
 } from './secure-startup';
 import logger from './logger';
 import { shutdownTelemetry } from './telemetry';
 import { configureExecutionProfileMetrics } from './metrics';
+import { closeHostedAppQueueResources } from './hosted-app/queue';
+import { createStorePairingMonitor, probeFileServerStore } from './store-pairing';
 
 const { INSTANCE_ID } = env;
 let isShuttingDown = false;
@@ -36,6 +46,34 @@ async function shutdownTracing(): Promise<void> {
 
 async function validateLifecycleAuthConfig(): Promise<void> {
   await validateStartupAuthConfig();
+}
+
+function fileServerHost(): string {
+  try {
+    return new URL(env.FILE_SERVER_URL).host;
+  } catch {
+    return 'invalid FILE_SERVER_URL';
+  }
+}
+
+const fileServerStore = createStorePairingMonitor({
+  probe: () => probeFileServerStore({ store: connection, fileServerUrl: env.FILE_SERVER_URL }),
+  log: logger,
+  fileServer: fileServerHost(),
+});
+
+/**
+ * Waits for the first store check only, which is bounded: an unreachable or
+ * older file server is inconclusive and never holds startup.
+ */
+async function verifyFileServerStore(): Promise<void> {
+  if (!env.FILE_SERVER_STORE_CHECK || env.FILE_SERVER_URL.trim() === '') return;
+  await fileServerStore.start();
+}
+
+/** True once the configured file server is known to use a different Redis. */
+export function checkFileServerStoreMismatch(): boolean {
+  return fileServerStore.status() === 'split';
 }
 
 // Flag to track if this process runs workers
@@ -89,14 +127,20 @@ function setupQueueListeners(queue: Queue, name: string): void {
 export async function startupApiOnly(): Promise<void> {
   logger.info('Starting API service (no workers)...');
   validateApiHardenedConfig();
+  validateApiBridgePolicy();
   validateExecutionProfilePolicy({ requireBackendMatch: false });
-  /* No validateSandboxBackendPolicy() here: an API-only pod authenticates and
+  validateApiSandboxBackendPolicy();
+  validateHostedAppsApiConfig();
+  /* No full validateSandboxBackendPolicy() here: an API-only pod authenticates and
    * enqueues jobs, it never constructs the Lambda backend or checkpoint store.
+   * Bridge credentials are validated separately above because this process
+   * exposes the public registration, lease, and settlement routes.
    * Validating that policy would force worker-only config (LAMBDA_MICROVM_* and
    * the MINIO_* checkpoint creds) into API pods just to boot. The worker and
    * combined startups own that validation. */
   await validateLifecycleAuthConfig();
   configureProfileMetrics();
+  await verifyFileServerStore();
 
   // Set up queue listeners for monitoring (optional, for observability)
   setupQueueListeners(pyQueue, 'Python');
@@ -119,6 +163,9 @@ export async function startupWorkerOnly(): Promise<void> {
 
   // Dynamically import workers to start them
   const { pyWorker, otherWorker } = await import('./workers');
+  const hostedAppWorker = env.HOSTED_APPS_ENABLED
+    ? (await import('./hosted-app/worker')).hostedAppWorker
+    : undefined;
 
   registerWorkers();
 
@@ -134,6 +181,9 @@ export async function startupWorkerOnly(): Promise<void> {
       throw new Error('Other worker is not running');
     }
     logger.info('Workers health check passed');
+    if (env.HOSTED_APPS_ENABLED && !hostedAppWorker?.isRunning()) {
+      throw new Error('Hosted app worker is not running');
+    }
   };
 
   checkWorkers();
@@ -150,15 +200,21 @@ async function gracefulStartup(): Promise<void> {
   validateApiHardenedConfig();
   validateWorkerHardenedConfig();
   validateExecutionProfilePolicy();
+  validateHostedAppsApiConfig();
   validateSandboxBackendPolicy();
+  validateApiBridgePolicy();
   await validateLifecycleAuthConfig();
   configureProfileMetrics();
+  await verifyFileServerStore();
 
   try {
     logger.info('Setting up queues...');
 
     // Import workers (this starts them)
     const { pyWorker, otherWorker } = await import('./workers');
+    const hostedAppWorker = env.HOSTED_APPS_ENABLED
+      ? (await import('./hosted-app/worker')).hostedAppWorker
+      : undefined;
 
     registerWorkers();
 
@@ -178,6 +234,9 @@ async function gracefulStartup(): Promise<void> {
         throw new Error('Other worker is not running');
       }
       logger.info('Workers health check passed');
+      if (env.HOSTED_APPS_ENABLED && !hostedAppWorker?.isRunning()) {
+        throw new Error('Hosted app worker is not running');
+      }
     };
 
     checkWorkers();
@@ -209,22 +268,31 @@ export async function gracefulShutdown(): Promise<void> {
   isShuttingDown = true;
 
   logger.info('Initiating graceful shutdown...');
+  fileServerStore.stop();
 
   const shutdownTimeout = setTimeout(() => {
     logger.error('Shutdown timeout reached, forcing exit');
     process.exit(1);
-  }, 30000);
+  }, hasWorkers && env.HOSTED_APPS_ENABLED
+    ? hostedAppOperationTimeoutMs() + env.LAMBDA_MICROVM_LAUNCH_TIMEOUT_MS + 30_000
+    : 30_000);
 
   try {
     if (hasWorkers) {
       // Worker shutdown: close workers gracefully
       const { pyWorker, otherWorker } = await import('./workers');
+      const hostedAppWorker = env.HOSTED_APPS_ENABLED
+        ? (await import('./hosted-app/worker')).hostedAppWorker
+        : undefined;
 
       // Pause workers and wait for active jobs to complete
       // Note: We pause workers, NOT queues (queues are shared)
       // pause(false) = wait for active jobs to finish before resolving (doNotWaitActive=false)
       // pause(true) = return immediately without waiting for active jobs
-      const pauseAndDrain = async (worker: typeof pyWorker, name: string): Promise<void> => {
+      const pauseAndDrain = async (
+        worker: { pause(doNotWaitActive?: boolean): Promise<void> },
+        name: string,
+      ): Promise<void> => {
         logger.info(`Pausing ${name} worker and waiting for active jobs to drain...`);
         try {
           // doNotWaitActive=false means wait for active jobs to complete
@@ -237,23 +305,23 @@ export async function gracefulShutdown(): Promise<void> {
 
       await Promise.all([
         pauseAndDrain(pyWorker, 'Python'),
-        pauseAndDrain(otherWorker, 'Other')
+        pauseAndDrain(otherWorker, 'Other'),
+        ...(hostedAppWorker ? [pauseAndDrain(hostedAppWorker, 'Hosted app')] : []),
       ]);
 
       // Close workers
       await Promise.all([
         pyWorker.close(),
-        otherWorker.close()
+        otherWorker.close(),
+        ...(hostedAppWorker ? [hostedAppWorker.close()] : []),
       ]);
       logger.info('Workers closed');
     }
 
     // Close queue connections (both API and Worker need this)
     await Promise.all([
-      pyQueue.close(),
-      otherQueue.close(),
-      pyQueueEvents.close(),
-      otherQueueEvents.close()
+      closeQueueConnections(),
+      closeHostedAppQueueResources(),
     ]);
     logger.info('Queue connections closed');
 

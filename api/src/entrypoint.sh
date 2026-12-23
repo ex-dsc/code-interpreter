@@ -3,6 +3,10 @@ set -e
 
 echo "Starting NsJail sandbox API..."
 
+# Rootfs COPY carries the addon file, but not the build image's Docker ENV.
+# Establish its installed path inside the guest, after the VM/chroot boundary.
+export SANDBOX_PIPE_ADDON="${SANDBOX_PIPE_ADDON:-/usr/local/lib/anonymous-pipes.node}"
+
 # Raise the RLIMIT_NOFILE limits so per-job nsjail can set its own soft
 # limit (SANDBOX_MAX_OPEN_FILES) without EPERM. The AWS Lambda MicroVM base
 # image ships a 1024 hard cap, below the sandbox default of 2048; nsjail
@@ -123,8 +127,8 @@ fi
 ALLOWED_PORT="${SANDBOX_ALLOWED_LOCAL_NETWORK_PORT:-0}"
 
 # NsJail runs sandboxed processes as inside UID 65534 (nobody), mapped to a
-# per-job outside UID by the sandbox API. The proxy socket remains mounted
-# into each jail, so it does not need per-UID ownership.
+# per-job outside UID by the sandbox API. Authorized tool-call invocations
+# receive two anonymous pipe ends; no socket path is mounted into a jail.
 SANDBOX_UID=65534
 
 # Extract API port from bind address (default 2000)
@@ -136,11 +140,11 @@ if [ "$ALLOWED_PORT" -gt 0 ] 2>/dev/null; then
         exit 1
     fi
 
-    echo "Tool-call socket forwarding enabled for UID $SANDBOX_UID (port $ALLOWED_PORT)"
+    echo "Tool-call pipe forwarding enabled for UID $SANDBOX_UID (port $ALLOWED_PORT)"
     # Do not start Node here. Lambda MicroVM image creation snapshots this
     # already-running container, and the official Node binary embeds OpenSSL.
-    # The API starts and awaits the narrow Unix-socket proxy only after a
-    # post-restore /execute is authorized for tool calls.
+    # The API starts a per-invocation pipe broker only after a post-restore
+    # /execute is authorized for tool calls.
 fi
 
 # Package permissions are finalized by package-init when the PVC is populated.
@@ -171,29 +175,34 @@ fi
 	    chmod 777 "$SMOKE_DIR"
 	fi
 SMOKE_LOG=$(mktemp)
+SMOKE_STDERR=$(mktemp)
 
 NSJAIL_CGROUP_ARGS=()
 if [ "$SANDBOX_USE_CGROUPV2" = "true" ]; then
     NSJAIL_CGROUP_ARGS=(--use_cgroupv2)
 fi
 
-if timeout 10 /usr/sbin/nsjail --config "${NSJAIL_CONFIG:-/sandbox_api/config/sandbox.cfg}" \
+if timeout 10 /usr/local/bin/sandbox-supervisor-policy "${NSJAIL_PATH:-/usr/sbin/nsjail}" --config "${NSJAIL_CONFIG:-/sandbox_api/config/sandbox.cfg}" \
     "${NSJAIL_CGROUP_ARGS[@]}" --log "$SMOKE_LOG" \
     --user "65534:${SMOKE_OUTSIDE_UID}:1" --group "65534:${SMOKE_OUTSIDE_GID}:1" \
     -s /usr/bin:/bin -s /usr/lib:/lib -s /usr/lib64:/lib64 \
     -B "$SMOKE_DIR:/mnt/data" \
-    -- /bin/sh -c 'printf "%s\n" sandbox_ok > /mnt/data/smoke.txt && test "$(cat /mnt/data/smoke.txt)" = sandbox_ok' > /dev/null 2>&1; then
+    -- /bin/sh -c 'printf "%s\n" sandbox_ok > /mnt/data/smoke.txt && test "$(cat /mnt/data/smoke.txt)" = sandbox_ok' > /dev/null 2>"$SMOKE_STDERR"; then
     echo "NsJail smoke test passed"
 else
     echo "FATAL: NsJail smoke test failed — sandbox cannot start"
     echo "NsJail log output:"
     cat "$SMOKE_LOG" 2>/dev/null || true
+    echo "NsJail stderr:"
+    cat "$SMOKE_STDERR" 2>/dev/null || true
     rm -f "$SMOKE_LOG"
+    rm -f "$SMOKE_STDERR"
     rm -rf "$SMOKE_DIR"
     exit 1
 fi
 rm -f "$SMOKE_LOG"
+rm -f "$SMOKE_STDERR"
 rm -rf "$SMOKE_DIR"
 
 echo "Starting sandbox API server..."
-exec bun run /sandbox_api/.build/index.js
+exec /usr/local/bin/sandbox-supervisor-policy bun run /sandbox_api/.build/index.js

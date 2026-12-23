@@ -4,6 +4,7 @@ import type { TFile } from '../job';
 import { getLatestRuntimeMatchingLanguageVersion, getRuntimes } from '../runtime';
 import { logger } from '../logger';
 import { config } from '../config';
+import { reconcileArtifactDelivery } from '../delivery';
 import {
   Job,
   SessionWorkspaceDirtyError,
@@ -25,21 +26,125 @@ import {
   parseSessionBindingFromHeader,
 } from '../session-workspace';
 import { streamSessionCheckpoint, restoreSessionCheckpoint } from '../session-checkpoint';
-import { ensureToolCallSocketProxyReady } from '../tool-call-socket-process';
+import drainRouter, { withSandboxDrain } from './drain';
 import {
   SESSION_INPUT_CACHE_MAX_OBJECTS,
   hasCachedInput,
   pruneInputCache,
   storeCachedInputs,
 } from '../session-inputs';
+import {
+  HostedAppError,
+  hostedAppSupervisor,
+} from '../hosted-app';
+import {
+  executeWorkspaceCommand,
+  hasWorkspaceCommandToken,
+  WorkspaceCommandRequestError,
+} from '../workspace-command';
 
 const router = express.Router();
 const SYNTHETIC_PRINCIPAL_SOURCE = 'synthetic_test';
+
+/**
+ * Deduplicate files by destination name. Some callers (e.g. LibreChat)
+ * send the same file more than once per request when a user re-uploads a
+ * file in the same conversation. The sandbox rejects duplicate destinations,
+ * which surfaces to the end user as a confusing "sandbox is down" error.
+ * Keeps the latest uploaded file at each destination without moving its
+ * original position (the first runnable file is the program entrypoint).
+ * Never replace inline source code with an uploaded file.
+ */
+export function deduplicateFilesByDestination(files: TFile[]): TFile[] {
+  if (files.length > config.max_input_files) {
+    throw { message: `files cannot contain more than ${config.max_input_files} destinations` };
+  }
+  const byDestination = new Map<string, TFile>();
+  for (const [i, file] of files.entries()) {
+    // Validate even entries that would otherwise be replaced by a later upload.
+    const destination = validateExecuteFile(file, i);
+    const previous = byDestination.get(destination);
+    if (previous && (typeof previous.content === 'string' || typeof file.content === 'string')) {
+      throw { message: `files contains duplicate destination "${destination}" involving inline content` };
+    }
+    // Updating a Map value preserves its first position for Job.execute's entrypoint.
+    // Manifest claims use original indices; Job would otherwise renumber unnamed files.
+    byDestination.set(destination, file.name ? file : { ...file, name: destination });
+  }
+  if (byDestination.size < files.length) {
+    logger.warn(
+      { original: files.length, deduped: byDestination.size },
+      'Deduplicated file list before validation',
+    );
+  }
+  return [...byDestination.values()];
+}
+// Register lifecycle routes before the content-type guard so the signed
+// preStop request can use a bodyless POST.
+router.use(drainRouter);
 
 function existingDestinationConflictMessage(existing: string, destination: string): string {
   return existing === destination
     ? `files contains duplicate destination "${destination}"`
     : `files contains conflicting destinations "${existing}" and "${destination}"`;
+}
+
+function validateExecuteFile(value: TFile, i: number): string {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) {
+    throw { message: `files[${i}] must be an object` };
+  }
+  const file = value as TFile;
+  const inline = typeof file.content === 'string';
+  const byRef = typeof file.id === 'string' && file.id.length > 0;
+  if (inline === byRef) {
+    throw {
+      message: `files[${i}] must contain exactly one of non-empty id or string content`,
+    };
+  }
+  if (file.id !== undefined && !byRef) {
+    throw { message: `files[${i}].id must be a non-empty string if provided` };
+  }
+  if (byRef) {
+    if (typeof file.storage_session_id !== 'string' || file.storage_session_id.length === 0) {
+      throw { message: `files[${i}].storage_session_id is required as a non-empty string for file refs` };
+    }
+  } else if (file.storage_session_id !== undefined || file.input_cache_key !== undefined) {
+    throw {
+      message: `files[${i}] inline content cannot include storage_session_id or input_cache_key`,
+    };
+  }
+  if (file.name !== undefined && typeof file.name !== 'string') {
+    throw { message: `files[${i}].name must be a string if provided` };
+  }
+  if (
+    file.encoding !== undefined
+    && !(['base64', 'hex', 'utf8'] as const).includes(file.encoding)
+  ) {
+    throw { message: `files[${i}].encoding must be base64, hex, or utf8 if provided` };
+  }
+  if (file.entity_id !== undefined && typeof file.entity_id !== 'string') {
+    throw { message: `files[${i}].entity_id must be a string if provided` };
+  }
+  if (
+    file.input_cache_key !== undefined &&
+    (
+      typeof file.input_cache_key !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(file.input_cache_key)
+    )
+  ) {
+    throw { message: `files[${i}].input_cache_key must be a 64-character lowercase hex digest` };
+  }
+  const destination = file.name || `file${i}.code`;
+  try {
+    validateFilePath(destination, '/tmp/codeapi-request-validation');
+  } catch (error) {
+    throw {
+      message: error instanceof Error
+        ? `files[${i}].name is invalid: ${error.message}`
+        : `files[${i}].name is invalid`,
+    };
+  }
+  return destination;
 }
 
 export function validateExecuteFiles(files: TFile[]): void {
@@ -48,60 +153,7 @@ export function validateExecuteFiles(files: TFile[]): void {
   }
   const destinations = new Set<string>();
   for (const [i, value] of files.entries()) {
-    if (value == null || typeof value !== 'object' || Array.isArray(value)) {
-      throw { message: `files[${i}] must be an object` };
-    }
-    const file = value as TFile;
-    const inline = typeof file.content === 'string';
-    const byRef = typeof file.id === 'string' && file.id.length > 0;
-    if (inline === byRef) {
-      throw {
-        message: `files[${i}] must contain exactly one of non-empty id or string content`,
-      };
-    }
-    if (file.id !== undefined && !byRef) {
-      throw { message: `files[${i}].id must be a non-empty string if provided` };
-    }
-    if (byRef) {
-      if (typeof file.storage_session_id !== 'string' || file.storage_session_id.length === 0) {
-        throw { message: `files[${i}].storage_session_id is required as a non-empty string for file refs` };
-      }
-    } else if (file.storage_session_id !== undefined || file.input_cache_key !== undefined) {
-      throw {
-        message: `files[${i}] inline content cannot include storage_session_id or input_cache_key`,
-      };
-    }
-    if (file.name !== undefined && typeof file.name !== 'string') {
-      throw { message: `files[${i}].name must be a string if provided` };
-    }
-    if (
-      file.encoding !== undefined
-      && !(['base64', 'hex', 'utf8'] as const).includes(file.encoding)
-    ) {
-      throw { message: `files[${i}].encoding must be base64, hex, or utf8 if provided` };
-    }
-    if (file.entity_id !== undefined && typeof file.entity_id !== 'string') {
-      throw { message: `files[${i}].entity_id must be a string if provided` };
-    }
-    if (
-      file.input_cache_key !== undefined &&
-      (
-        typeof file.input_cache_key !== 'string' ||
-        !/^[0-9a-f]{64}$/.test(file.input_cache_key)
-      )
-    ) {
-      throw { message: `files[${i}].input_cache_key must be a 64-character lowercase hex digest` };
-    }
-    const destination = file.name || `file${i}.code`;
-    try {
-      validateFilePath(destination, '/tmp/codeapi-request-validation');
-    } catch (error) {
-      throw {
-        message: error instanceof Error
-          ? `files[${i}].name is invalid: ${error.message}`
-          : `files[${i}].name is invalid`,
-      };
-    }
+    const destination = validateExecuteFile(value, i);
     const conflict = [...destinations].find(
       existing =>
         existing === destination ||
@@ -241,12 +293,13 @@ function getJob(
   runtimeSessionHeader?: string | string[],
 ): Job {
   const {
-    session_id, language, version, args, stdin, files,
+    session_id, language, version, args, stdin, files: rawFiles,
     compile_memory_limit, run_memory_limit,
-    run_timeout, compile_timeout,
+    compile_timeout,
     run_cpu_time, compile_cpu_time,
     env_vars,
   } = body;
+  let files = rawFiles;
 
   if (!language || typeof language !== 'string') {
     throw { message: 'language is required as a string' };
@@ -261,6 +314,7 @@ function getJob(
     throw { message: 'tool_call_socket must be a boolean if specified' };
   }
   validateExecuteArguments(args, stdin);
+  files = deduplicateFilesByDestination(files);
   validateExecuteFiles(files);
 
   const rt = getLatestRuntimeMatchingLanguageVersion(language, version);
@@ -278,7 +332,12 @@ function getJob(
     throw { message: 'files must include at least one runnable source file' };
   }
 
-  validateConstraints(body, rt);
+  // A runtime timeout is a cap, not a request to exceed the runtime's own
+  // limit. Resolve it here, where language/package overrides are available.
+  const runTimeout = typeof body.run_timeout === 'number' && rt.timeouts.run > 0
+    ? Math.min(body.run_timeout, rt.timeouts.run)
+    : body.run_timeout;
+  validateConstraints({ ...body, run_timeout: runTimeout }, rt);
 
   /* Session mode is per-request opt-in: only run in the persistent workspace
    * when THIS request carried a valid X-Runtime-Session-Id. A headerless or
@@ -319,7 +378,7 @@ function getJob(
     stdin: stdin ?? '',
     files,
     timeouts: {
-      run: run_timeout ?? rt.timeouts.run,
+      run: runTimeout ?? rt.timeouts.run,
       compile: compile_timeout ?? rt.timeouts.compile,
     },
     cpu_times: {
@@ -378,12 +437,36 @@ function manifestErrorStatus(error: ExecutionManifestError): number {
   return 403;
 }
 
+router.use('/workspace/execute', (req: Request, res: Response, next: NextFunction) => {
+  if (req.method !== 'POST') return next();
+  if (!config.external_workspace_enabled) {
+    return res.status(404).json({ message: 'Not Found' });
+  }
+  if (!hasWorkspaceCommandToken(
+    config.external_workspace_token,
+    req.header('X-LibreChat-Workspace-Token'),
+  )) {
+    return res.status(401).json({ message: 'Unauthorized' });
+  }
+  next();
+});
+
 router.use((req: Request, res: Response, next: NextFunction) => {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
   /* Checkpoint restore and additive file delivery stream tar.gz bodies, not JSON. */
   if (req.path === '/session/restore' || req.path === '/session/inputs') return next();
   if (!req.headers['content-type']?.startsWith('application/json')) {
     return res.status(415).json({ message: 'requests must be of type application/json' });
+  }
+  next();
+});
+
+/* A hosted-app image is a dedicated process host, not an execution runner.
+ * Keeping `/execute` structurally unavailable prevents a resident app and an
+ * NsJail job from sharing the pinned session UID/workspace concurrently. */
+router.use('/execute', (_req: Request, res: Response, next: NextFunction) => {
+  if (config.hosted_apps_enabled) {
+    return res.status(404).json({ message: 'Not Found' });
   }
   next();
 });
@@ -396,7 +479,7 @@ router.use((req: Request, res: Response, next: NextFunction) => {
  * `index.ts` for the routing-order rationale). Keep the limit configurable:
  * analyst workflows may send large scripts or replay payloads, while file
  * bytes should still move through the gateway/file path. */
-router.post('/execute', express.json({ limit: config.execute_body_limit }), async (req: Request, res: Response) => {
+router.post('/execute', withSandboxDrain(express.json({ limit: config.execute_body_limit }), async (req: Request, res: Response) => {
   const started = performance.now();
   let job: Job | undefined;
   let cleanedUp = false;
@@ -499,9 +582,6 @@ router.post('/execute', express.json({ limit: config.execute_body_limit }), asyn
     }
 
     try {
-      if (toolCallSocketEnabled) {
-        await ensureToolCallSocketProxyReady();
-      }
       await withSpan('codeapi.sandbox.prime', {
         'codeapi.language': job.runtime.language,
       }, () => job!.prime());
@@ -530,23 +610,32 @@ router.post('/execute', express.json({ limit: config.execute_body_limit }), asyn
             return new Set<string>();
           });
 
-        const generatedIds = new Set(job.getGeneratedFileIds());
-        const before = result.files.length;
-        result.files = result.files.filter(
-          f => !generatedIds.has(f.id) || uploaded.has(f.id),
+        const delivery = reconcileArtifactDelivery(
+          result.files,
+          job.getGeneratedFileIds(),
+          uploaded,
         );
-        const dropped = before - result.files.length;
-        if (dropped > 0) {
+        result.files = delivery.files;
+        result.artifact_delivery = delivery.artifact_delivery;
+        if (delivery.artifact_delivery) {
           logger.warn(
-            { job: job.uuid, dropped, kept: result.files.length },
+            {
+              job: job.uuid,
+              dropped: delivery.artifact_delivery.failed,
+              kept: result.files.length,
+            },
             'Pruned files from response because upload did not reach file_server',
           );
         }
       }
 
+      /* Upload must finish before cleanup, and cleanup must settle before
+       * acknowledging completion. Failed removals retain a quarantined UID. */
+      await cleanupHandler();
       metricsOutcome = 'success';
       return res.status(200).json(result);
     } catch (error) {
+      await cleanupHandler();
       /* Deliberately BEFORE the ValidationError branch below: once priming has
        * completed, the workspace has been written to, so any later failure —
        * including a validation one — leaves state the next execute must not
@@ -596,6 +685,40 @@ router.post('/execute', express.json({ limit: config.execute_body_limit }), asyn
       language: metricsLanguage,
       outcome: metricsOutcome,
       durationSeconds: (performance.now() - started) / 1000,
+    });
+  }
+}));
+
+router.post('/workspace/execute', express.json({ limit: '256kb' }), async (req: Request, res: Response) => {
+  let binding;
+  try {
+    binding = parseSessionBindingFromHeader(req.headers[RUNTIME_SESSION_ID_HEADER]);
+  } catch (error) {
+    return res.status(400).json({
+      message: error instanceof Error ? error.message : 'Invalid runtime session',
+    });
+  }
+  if (!binding) {
+    return res.status(400).json({ message: 'X-Runtime-Session-Id is required' });
+  }
+  if (!bindSessionWorkspace(binding)) {
+    return res.status(409).json({
+      error: 'session_workspace_dirty',
+      message: 'Runner is bound to a different runtime session',
+    });
+  }
+  try {
+    return res.status(200).json(await executeWorkspaceCommand(req.body, {
+      workspaceRoot: config.external_workspace_root,
+    }));
+  } catch (error) {
+    if (error instanceof WorkspaceCommandRequestError) {
+      return res.status(400).json({ message: error.message });
+    }
+    logger.error({ err: error }, 'Sandboxed workspace command failed');
+    return res.status(500).json({
+      error: 'sandbox_execution_failed',
+      message: 'Sandboxed workspace command failed',
     });
   }
 });
@@ -669,23 +792,102 @@ function bindSessionFromHeader(req: Request): SessionBindFailure | null {
   return null;
 }
 
-/* Express 4 (pinned) does NOT auto-forward rejected route-handler promises, so
- * `.catch(next)` is required or a rejection (e.g. session.ownership()) hangs the
- * request and surfaces as an unhandled rejection instead of a 5xx. */
+/* `.catch(next)` hands rejections (e.g. session.ownership()) to the error
+ * middleware so they surface as a 5xx. Express 5 auto-forwards rejected
+ * route-handler promises too, so this is now belt-and-braces; it was strictly
+ * required under the previously pinned Express 4, where a rejection instead
+ * hung the request and surfaced as an unhandled rejection. */
 router.get('/session/checkpoint', (req: Request, res: Response, next: NextFunction) => {
   const failure = bindSessionFromHeader(req);
   if (failure) {
     return res.status(failure.status).json(failure.body);
   }
-  return streamSessionCheckpoint(res).catch(next);
+  const checkpoint = (): Promise<void> => streamSessionCheckpoint(res);
+  return (config.hosted_apps_enabled
+    ? hostedAppSupervisor.withQuiescedWorkspace(checkpoint)
+    : checkpoint()
+  ).catch(error => hostedAppFailure(error, res, next));
 });
 router.post('/session/restore', (req: Request, res: Response, next: NextFunction) => {
   const failure = bindSessionFromHeader(req);
   if (failure) {
     return res.status(failure.status).json(failure.body);
   }
-  return restoreSessionCheckpoint(req, res).catch(next);
+  const restore = (): Promise<void> => restoreSessionCheckpoint(req, res);
+  return (config.hosted_apps_enabled
+    ? hostedAppSupervisor.withQuiescedWorkspace(restore)
+    : restore()
+  ).catch(error => hostedAppFailure(error, res, next));
 });
+
+function requireHostedAppTarget(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): Response | void {
+  if (!config.hosted_apps_enabled) {
+    return res.status(404).json({ message: 'Not Found' });
+  }
+  next();
+}
+
+function hostedAppFailure(
+  error: unknown,
+  res: Response,
+  next: NextFunction,
+): Response | void {
+  if (error instanceof HostedAppError) {
+    return res.status(error.status).json({ error: error.code, message: error.message });
+  }
+  next(error);
+}
+
+/* Dedicated Lambda MicroVM resident-server adapter. The control plane first
+ * restores an immutable session checkpoint into this VM, then starts exactly
+ * one foreground process. Preview traffic uses a separate AWS token restricted
+ * to `hosted_app_port`; these control routes stay on the runner port. */
+router.post(
+  '/hosted-app/start',
+  requireHostedAppTarget,
+  express.json({ limit: '64kb' }),
+  (req: Request, res: Response, next: NextFunction) => {
+    const failure = bindSessionFromHeader(req);
+    if (failure) return res.status(failure.status).json(failure.body);
+    return hostedAppSupervisor.start(req.body)
+      .then(status => res.status(200).json(status))
+      .catch(error => hostedAppFailure(error, res, next));
+  },
+);
+
+router.get(
+  '/hosted-app/status',
+  requireHostedAppTarget,
+  (req: Request, res: Response) => {
+    const failure = bindSessionFromHeader(req);
+    if (failure) return res.status(failure.status).json(failure.body);
+    const status = hostedAppSupervisor.status();
+    if (!status) {
+      return res.status(404).json({
+        error: 'hosted_app_not_running',
+        message: 'No hosted app has been started',
+      });
+    }
+    return res.status(200).json(status);
+  },
+);
+
+router.post(
+  '/hosted-app/stop',
+  requireHostedAppTarget,
+  express.json({ limit: '1kb' }),
+  (req: Request, res: Response, next: NextFunction) => {
+    const failure = bindSessionFromHeader(req);
+    if (failure) return res.status(failure.status).json(failure.body);
+    return hostedAppSupervisor.stop()
+      .then(status => status ? res.status(200).json(status) : res.status(204).send())
+      .catch(error => hostedAppFailure(error, res, next));
+  },
+);
 /**
  * Input delivery for backends whose sandbox cannot reach the file server.
  *
